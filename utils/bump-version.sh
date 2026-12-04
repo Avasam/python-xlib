@@ -27,10 +27,38 @@ git fetch --quiet origin "$branch"
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "origin/$branch")" ] \
   || fail "HEAD differs from origin/$branch, push or pull first so CI runs on what gets released"
 
+# macOS runners are often short on capacity, and GitHub cancels a job that no runner picked up in time.
+# That says nothing about the code, so such a job does not block a release. Any other unsuccessful job does.
+# https://github.com/actions/runner-images/issues/15291
+allow_only_macos_runner_timeouts() {
+  run_url="https://github.com/$repo/actions/runs/$1"
+  jobs=$(gh api "repos/$repo/actions/runs/$1/jobs" --paginate --jq '
+    .jobs[]
+    | select(.conclusion != "success" and .conclusion != "skipped")
+    | if .conclusion == "cancelled" and (.runner_name // "") == "" and any(.labels[]; startswith("macos"))
+      then "timeout \(.id) \(.name)"
+      else "other \(.id) \(.name)"
+      end')
+  [ -n "$jobs" ] || fail "CI on $sha failed without a failed job, see $run_url"
+  while read -r kind id name; do
+    [ "$kind" = timeout ] || fail "CI job '$name' did not succeed, see $run_url"
+    gh api "repos/$repo/check-runs/$id/annotations" --jq '.[].message' \
+      | grep -qF 'The job was not acquired by Runner of type hosted' \
+      || fail "CI job '$name' was cancelled, but not for lack of a macOS runner, see $run_url"
+    echo "warning: ignoring CI job '$name', no macOS runner picked it up in time" >&2
+  done <<EOF
+$jobs
+EOF
+}
+
 sha=$(git rev-parse HEAD)
-ci=$(gh run list --repo "$repo" --workflow ci.yml --commit "$sha" --json status,conclusion \
-  --jq '.[0] | if . == null then "missing" elif .status != "completed" then .status else .conclusion end')
-[ "$ci" = success ] || fail "CI on $sha is '$ci', not 'success'"
+ci=$(gh run list --repo "$repo" --workflow ci.yml --commit "$sha" --json databaseId,status,conclusion \
+  --jq '.[0] | if . == null then "missing" elif .status != "completed" then .status else "\(.conclusion) \(.databaseId)" end')
+case $ci in
+  success\ *) ;;
+  failure\ *) allow_only_macos_runner_timeouts "${ci#* }" ;;
+  *) fail "CI on $sha is '${ci%% *}', not 'success'" ;;
+esac
 
 sh .github/scripts/changelog-section.sh Unreleased >/dev/null || fail "nothing to release"
 
