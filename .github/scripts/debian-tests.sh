@@ -43,4 +43,8 @@ export PYBUILD_TEST_UNITTEST=1
 apt-get build-dep -y ./
 dpkg-buildpackage --no-sign --build=binary
 
-autopkgtest --no-built-binaries ../*.deb ./ -- null
+# autopkgtest refuses local binaries on a testbed that cannot revert its apt sources.
+#(like null https://bugs.debian.org/1155835)
+# Installed beforehand, they satisfy the test dependencies instead.
+apt-get install -y --no-install-recommends ../*.deb
+autopkgtest --no-built-binaries ./ -- null
